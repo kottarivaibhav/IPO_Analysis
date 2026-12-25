@@ -1,5 +1,8 @@
 import streamlit as st
 from data import SNAPSHOT, load_ipos
+from ipo_api import load_live_data, normalize
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 st.set_page_config(page_title="IPO Analyzer · Mainboard", layout="wide")
 st.html("""
@@ -27,29 +30,55 @@ st.html("""
 @media(max-width:660px){.stats,.facts{grid-template-columns:1fr 1fr}.hero{padding:19px}.brand{font-size:18px}}
 </style>
 """)
-ipos = load_ipos()
+live, warning = load_live_data()
+ipos = [normalize(item) for item in live["data"]] if live else load_ipos()
+is_live = live is not None
+if warning:
+    st.warning(warning)
 states = ["Open", "Upcoming", "Closed", "Listed"]
 counts = {s: sum(i["status"] == s for i in ipos) for s in states}
 stats = "".join(f"<div><span>{s}</span><b>{n:02}</b></div>" for s,n in counts.items())
+updated = (datetime.fromisoformat(live["fetched_at"]).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y · %I:%M %p IST") if is_live else f"{SNAPSHOT:%d %b %Y} · 2:00 PM IST")
+source_label = "Live data" if is_live else "Sample data"
+source_text = "IPO data by IPO Guru" if is_live else "Fictional companies and figures · No live feed"
 st.html(f"""
 <div class="brand"><div class="logo"><i style="height:40%"></i><i style="height:70%"></i><i style="height:100%"></i></div>
-IPO Analyzer<span class="tag">Sample data</span></div>
+IPO Analyzer<span class="tag">{source_label}</span></div>
 <div class="hero"><div class="eyebrow">INDIA &nbsp; / &nbsp; MAINBOARD</div>
 <div class="title">IPO watchlist</div>
-<div class="line"><span>Fictional companies and figures · No live feed</span>
-<span>Sample snapshot &nbsp; {SNAPSHOT:%d %b %Y} · 2:00 PM IST</span></div>
+<div class="line"><span>{source_text}</span>
+<span>Last loaded &nbsp; {updated}</span></div>
 <div class="stats">{stats}</div></div>""")
+if is_live:
+    st.caption("[IPO data by IPO Guru](https://www.ipoguru.in/) · Updates on the first visit after 10:00 AM and 2:00 PM IST. Category subscription requires a higher API plan.")
 categories = ["QIB", "NII", "Retail", "Total"]
 
 
 def multiple(value):
     return "—" if value is None else f"{value:.2f}×"
 
+def date_text(value):
+    if value is None:
+        return "TBA"
+    if hasattr(value, "strftime"):
+        return value.strftime("%d %b %Y")
+    try:
+        return datetime.fromisoformat(value).strftime("%d %b %Y")
+    except (ValueError, TypeError):
+        return str(value)
+
+def rupees(value):
+    return "—" if value is None else f"₹{value:,.0f}"
+
+def investment(i, price):
+    return rupees(price * i["lot"]) if price is not None and i["lot"] else "—"
+
 
 def row(i):
-    return {"Company": i["name"], "Bidding window": f"{i['opening']:%d}–{i['closing']:%d %b}",
-            "Price band": f"₹{i['low']:,}–{i['high']:,}", "Lot": i["lot"],
-            "Min. bid": f"₹{i['high']*i['lot']:,}", "Issue (₹ cr)": i["size"],
+    band = f"{rupees(i['low'])}–{rupees(i['high'])}" if i["low"] is not None and i["high"] is not None else "—"
+    return {"Company": i["name"], "Bidding window": f"{date_text(i['opening'])}–{date_text(i['closing'])}",
+            "Price band": band, "Lot": i["lot"],
+            "Min. bid": investment(i, i["high"]), "Issue (₹ cr)": i["size"],
             **dict(zip(categories, map(multiple, i["subs"])))}
 
 
@@ -66,10 +95,10 @@ for tab, state in zip(st.tabs(states), states):
         i = group[event.selection.rows[0] if event.selection.rows else 0]
         with st.container(border=True):
             initials = "".join(w[0] for w in i["name"].split()[:2])
-            facts = {"Opens": i["opening"].strftime("%d %b %Y"), "Closes": i["closing"].strftime("%d %b %Y"),
-                     "Listing date": i["listed"].strftime("%d %b %Y"), "Issue size": f"₹{i['size']:,} cr",
-                     "Price band": row(i)["Price band"], "Lot size": f"{i['lot']} shares",
-                     "One lot at floor": f"₹{i['low']*i['lot']:,}", "One lot at cap": row(i)["Min. bid"]}
+            facts = {"Opens": date_text(i["opening"]), "Closes": date_text(i["closing"]),
+                     "Listing date": date_text(i["listed"]), "Issue size": f"{rupees(i['size'])} cr" if i["size"] is not None else "—",
+                     "Price band": row(i)["Price band"], "Lot size": f"{i['lot']} shares" if i["lot"] else "—",
+                     "One lot at floor": investment(i, i["low"]), "One lot at cap": row(i)["Min. bid"]}
             cells = "".join(f"<div><small>{k}</small><b>{v}</b></div>" for k,v in facts.items())
             st.html(f"""<div class="company"><div class="initial">{initials}</div>
             <div>{i['name']}<small>{i['sector']} · Mainboard · {state}</small></div></div>
@@ -77,7 +106,7 @@ for tab, state in zip(st.tabs(states), states):
             st.divider()
             st.markdown("**Subscription by category**")
             if all(v is None for v in i["subs"]):
-                st.caption("Bidding has not opened yet.")
+                st.caption("Subscription figures are not available for this issue.")
             else:
                 peak = max(1, *(v or 0 for v in i["subs"]))
                 for col, label, value in zip(st.columns(4), categories, i["subs"]):
@@ -85,4 +114,6 @@ for tab, state in zip(st.tabs(states), states):
                     if value is not None:
                         col.progress(value / peak)
                 st.caption("Bars compare subscription multiples with the highest figure shown. Total is the overall subscription.")
-st.caption("Min. bid assumes one lot at the upper price band. All figures are illustrative. Planned data provider: [IPO Guru](https://www.ipoguru.in/).")
+            if is_live and i.get("url"):
+                st.markdown(f"[View issue at IPO Guru]({i['url']})")
+st.caption("Min. bid assumes one lot at the upper price band. " + ("[Data by IPO Guru](https://www.ipoguru.in/)." if is_live else "All figures are illustrative."))
